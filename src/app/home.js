@@ -1,21 +1,25 @@
-import { router } from "expo-router";
-import { onAuthStateChanged, signOut } from "firebase/auth";
+import { router, useFocusEffect } from "expo-router";
 import {
   addDoc,
   collection,
   deleteDoc,
   doc,
-  onSnapshot,
-  query,
   serverTimestamp,
-  updateDoc,
-  where,
 } from "firebase/firestore";
-import { useEffect, useState } from "react";
+import { useCallback, useRef, useState } from "react";
+import {
+  cancelAppointment,
+  clearToken,
+  getAppointments,
+  getToken,
+  getUser,
+  logout,
+} from "../services/api";
 
 import {
   ActivityIndicator,
   Alert,
+  RefreshControl,
   SafeAreaView,
   ScrollView,
   StatusBar,
@@ -26,7 +30,7 @@ import {
   View,
 } from "react-native";
 
-import { auth, db } from "../constants/firebase";
+import { db } from "../constants/firebase";
 
 // ACTIVIDADES DISPONIBLES
 const ACTIVIDADES = [
@@ -194,13 +198,53 @@ function ordenarPasadasDesc(a, b) {
   return obtenerFechaCompleta(b) - obtenerFechaCompleta(a);
 }
 
+// Adaptar la respuesta de Laravel a las tarjetas existentes.
+const ESTADOS_CITA = {
+  1: "Próxima",
+  2: "Pendiente",
+  3: "Cancelada",
+  4: "Asistió",
+  5: "No asistió",
+};
+
+function formatearHoraAPI(hora) {
+  const [h, m] = String(hora ?? "").split(":").map(Number);
+  if (!Number.isInteger(h) || !Number.isInteger(m)) return "";
+  return `${h % 12 || 12}:${String(m).padStart(2, "0")} ${h >= 12 ? "pm" : "am"}`;
+}
+
+function adaptarCita(cita) {
+  const fecha = String(cita.appointment_date ?? "").slice(0, 10);
+  const [anio, mes, dia] = fecha.split("-");
+  const inicio = formatearHoraAPI(cita.time_start);
+  const fin = formatearHoraAPI(cita.time_end);
+  const statusId = Number(cita.status_id);
+  return {
+    id: cita.id,
+    statusId,
+    estado: ESTADOS_CITA[statusId] ?? cita.status?.name ?? "Desconocido",
+    fecha: dia && mes && anio ? `${dia}/${mes}/${anio}` : "",
+    horario: inicio && fin ? `${inicio} - ${fin}` : inicio,
+    area: cita.area?.name ?? "Psicología",
+    especialista: [cita.employee?.first_name, cita.employee?.last_name]
+      .filter(Boolean).join(" ") || "Psicólogo asignado",
+    modalidad: cita.modality?.name ?? "Sin modalidad",
+  };
+}
+
 export default function Home() {
   const [usuario, setUsuario] = useState(null);
   const [citas, setCitas] = useState([]);
-  const [actividadesElegidas, setActividadesElegidas] = useState([]);
+  const [actividadesElegidas] = useState([]);
 
   const [cargando, setCargando] = useState(true);
   const [procesando, setProcesando] = useState(false);
+  const [actualizando, setActualizando] = useState(false);
+  const [ahora, setAhora] = useState(() => Date.now());
+  const [cancelandoId, setCancelandoId] = useState(null);
+  const cargaId = useRef(0);
+  const cancelacionEnCurso = useRef(false);
+  const inicializado = useRef(false);
 
   const [pestana, setPestana] = useState("inicio");
   const [filtroCitas, setFiltroCitas] = useState("Próximas");
@@ -209,89 +253,66 @@ export default function Home() {
   const [mostrarEscribir, setMostrarEscribir] = useState(false);
   const [textoActividad, setTextoActividad] = useState("");
 
-  // AUTENTICACIÓN Y CONEXIÓN CON FIRESTORE
-  useEffect(() => {
-    let unsubscribeCitas = null;
-    let unsubscribeActividades = null;
+  // Validar sesión y consultar citas al volver a Inicio o actualizar.
+  const cargarDatos = useCallback(async () => {
+    const idCarga = ++cargaId.current;
+    const vigente = () => idCarga === cargaId.current;
+    if (inicializado.current) setActualizando(true);
+    else setCargando(true);
 
-    const unsubscribeAuth = onAuthStateChanged(auth, (user) => {
-      if (unsubscribeCitas) {
-        unsubscribeCitas();
-        unsubscribeCitas = null;
-      }
-
-      if (unsubscribeActividades) {
-        unsubscribeActividades();
-        unsubscribeActividades = null;
-      }
-
-      if (!user) {
+    try {
+      const token = await getToken();
+      if (!vigente()) return;
+      if (!token) {
         setUsuario(null);
         setCitas([]);
-        setActividadesElegidas([]);
-        setCargando(false);
         router.replace("/login");
         return;
       }
 
+      const user = await getUser();
+      if (!vigente()) return;
       setUsuario(user);
-      setCargando(true);
+      inicializado.current = true;
 
-      const consultaCitas = query(
-        collection(db, "citas"),
-        where("userId", "==", user.uid),
-      );
-
-      unsubscribeCitas = onSnapshot(
-        consultaCitas,
-        (snapshot) => {
-          const lista = snapshot.docs.map((item) => ({
-            id: item.id,
-            ...item.data(),
-          }));
-
-          setCitas(lista.sort(ordenarPorFecha));
-          setCargando(false);
-        },
-        (error) => {
-          console.log("Error de citas:", error);
-          setCargando(false);
-          Alert.alert("Error", "No se pudieron cargar las citas.");
-        },
-      );
-
-      const consultaActividades = query(
-        collection(db, "actividadesUsuario"),
-        where("userId", "==", user.uid),
-      );
-
-      unsubscribeActividades = onSnapshot(
-        consultaActividades,
-        (snapshot) => {
-          const lista = snapshot.docs.map((item) => ({
-            id: item.id,
-            ...item.data(),
-          }));
-
-          setActividadesElegidas(lista);
-        },
-        (error) => {
-          console.log("Error de actividades:", error);
-          Alert.alert("Error", "No se pudieron cargar tus actividades.");
-        },
-      );
-    });
-
-    return () => {
-      unsubscribeAuth();
-      if (unsubscribeCitas) unsubscribeCitas();
-      if (unsubscribeActividades) unsubscribeActividades();
-    };
+      const lista = await getAppointments();
+      if (vigente()) {
+        setCitas(lista.map(adaptarCita));
+        setAhora(Date.now());
+      }
+    } catch (error) {
+      if (!vigente()) return;
+      if (error.status === 401 || error.status === 403) {
+        await clearToken();
+        if (!vigente()) return;
+        setUsuario(null);
+        setCitas([]);
+        router.replace("/login");
+      } else {
+        Alert.alert("Error de conexión", error.message || "No se pudieron consultar las citas. Desliza hacia abajo para reintentar.");
+      }
+    } finally {
+      if (vigente()) {
+        setCargando(false);
+        setActualizando(false);
+      }
+    }
   }, []);
+
+  useFocusEffect(useCallback(() => {
+    void cargarDatos();
+    const reloj = setInterval(() => setAhora(Date.now()), 60000);
+    return () => {
+      clearInterval(reloj);
+      cargaId.current += 1;
+    };
+  }, [cargarDatos]));
 
   // INFORMACIÓN DEL USUARIO
   const nombreCompleto =
-    usuario?.displayName || usuario?.email?.split("@")[0] || "Usuario";
+    [usuario?.first_name, usuario?.last_name]
+      .filter(Boolean)
+      .join(" ") || "Usuario";
 
   const partesNombre = nombreCompleto.trim().split(/\s+/);
 
@@ -300,28 +321,22 @@ export default function Home() {
       ? (partesNombre[0][0] + partesNombre[1][0]).toUpperCase()
       : (partesNombre[0]?.[0] || "U").toUpperCase();
 
-  const matricula = usuario?.email || "";
+  const matricula = usuario?.student?.matricula ?? "";
 
-  // CITAS PRÓXIMAS / PENDIENTES Y PASADAS (COMPLETADAS)
+  // Estados del catálogo de Laravel: 1 próxima, 2 pendiente,
+  // 3 cancelada, 4 asistió, 5 no asistió.
   const citasProximasPendientes = citas
-    .filter(
-      (c) =>
-        c.estado === "Pendiente" ||
-        c.estado === "Confirmada" ||
-        c.estado === "Próxima",
-    )
+    .filter((c) => [1, 2].includes(c.statusId))
     .sort(ordenarPorFecha);
 
   const citasPasadasCompletadas = citas
-    .filter((c) => c.estado === "Completada")
+    .filter((c) => [4, 5].includes(c.statusId))
     .sort(ordenarPasadasDesc);
 
-  const citasCompletadasTotal = citasPasadasCompletadas.length;
-  const citasCanceladasTotal = citas.filter(
-    (c) => c.estado === "Cancelada",
-  ).length;
+  const citasCompletadasTotal = citas.filter((c) => c.statusId === 4).length;
+  const citasCanceladasTotal = citas.filter((c) => c.statusId === 3).length;
   const historial = citas
-    .filter((c) => c.estado === "Completada" || c.estado === "Cancelada")
+    .filter((c) => [3, 4, 5].includes(c.statusId))
     .sort(ordenarPasadasDesc);
 
   const historialAgrupado = historial.reduce((grupos, cita) => {
@@ -341,13 +356,10 @@ export default function Home() {
   const asistencias = citasCompletadasTotal;
 
   // PRÓXIMA CITA
-  const ahora = Date.now();
-
   const proximaCita =
     citasProximasPendientes
       .filter((cita) => obtenerFechaCompleta(cita) >= ahora)
       .sort(ordenarPorFecha)[0] ||
-    citasProximasPendientes[0] ||
     null;
 
   // UNIR CITAS Y ACTIVIDADES INSCRITAS
@@ -488,22 +500,40 @@ export default function Home() {
     setMostrarEscribir(false);
   };
 
-  // CANCELAR CITA
+  // Cancelar en MySQL mediante la API, no mediante Firebase.
   const cancelarCita = (id) => {
+    if (cancelacionEnCurso.current) return;
     Alert.alert("Cancelar cita", "¿Estás seguro de cancelar esta cita?", [
       { text: "No", style: "cancel" },
       {
         text: "Sí, cancelar",
         style: "destructive",
         onPress: async () => {
+          if (cancelacionEnCurso.current) return;
+          cancelacionEnCurso.current = true;
+          setCancelandoId(id);
           try {
-            await updateDoc(doc(db, "citas", id), {
-              estado: "Cancelada",
-            });
+            await cancelAppointment(id);
+            // Invalidar consultas anteriores y actualizar tras la confirmación.
+            cargaId.current += 1;
+            setCitas((actuales) => actuales.map((cita) =>
+              cita.id === id ? { ...cita, statusId: 3, estado: "Cancelada" } : cita
+            ));
+            await cargarDatos();
             Alert.alert("Correcto", "Tu cita fue cancelada.");
           } catch (error) {
-            console.log(error);
-            Alert.alert("Error", "No se pudo cancelar la cita.");
+            if (error.status === 401 || error.status === 403) {
+              await clearToken();
+              setCitas([]);
+              setUsuario(null);
+              router.replace("/login");
+              return;
+            }
+            Alert.alert("Error", error.message || "No se pudo cancelar la cita.");
+            if (error.status === 409 || error.status === 404) await cargarDatos();
+          } finally {
+            cancelacionEnCurso.current = false;
+            setCancelandoId(null);
           }
         },
       },
@@ -542,7 +572,9 @@ export default function Home() {
         text: "Sí, cerrar sesión",
         onPress: async () => {
           try {
-            await signOut(auth);
+            await logout();
+            cargaId.current += 1;
+            setCitas([]);
             setUsuario(null);
             setPestana("inicio");
             router.replace("/login");
@@ -559,6 +591,9 @@ export default function Home() {
   const cambiarPestana = (nuevaPestana) => {
     setPestana(nuevaPestana);
     setMostrarEscribir(false);
+    if (["inicio", "citas", "historial", "perfil"].includes(nuevaPestana)) {
+      void cargarDatos();
+    }
   };
 
   // NAVEGACIÓN INFERIOR
@@ -600,6 +635,17 @@ export default function Home() {
       <View style={styles.loading}>
         <ActivityIndicator size="large" color={VERDE} />
         <Text style={styles.loadingText}>Cargando Kanvu...</Text>
+      </View>
+    );
+  }
+
+  if (!usuario) {
+    return (
+      <View style={styles.loading}>
+        <Text style={styles.loadingText}>No se pudo verificar tu sesión.</Text>
+        <TouchableOpacity style={styles.mainButton} onPress={cargarDatos}>
+          <Text style={styles.mainButtonText}>Reintentar</Text>
+        </TouchableOpacity>
       </View>
     );
   }
@@ -679,13 +725,13 @@ export default function Home() {
       !esPasada && (cita.estado === "Próxima" || cita.estado === "Confirmada");
 
     const badgeBg = esPasada
-      ? VERDE_CLARO
+      ? (cita.statusId === 4 ? VERDE_CLARO : ROJO_CLARO)
       : esProximaVerde
         ? VERDE_CLARO
         : BEIGE_PENDIENTE;
 
     const badgeColor = esPasada
-      ? VERDE
+      ? (cita.statusId === 4 ? VERDE : ROJO_TEXTO)
       : esProximaVerde
         ? VERDE
         : MARRON_PENDIENTE;
@@ -729,15 +775,16 @@ export default function Home() {
           <Text style={styles.citaRefMetaText}>♧ {modalidad}</Text>
         </View>
 
-        {!esPasada &&
+        {!esPasada && obtenerFechaCompleta(cita) > ahora &&
           (cita.estado === "Pendiente" ||
             cita.estado === "Confirmada" ||
             cita.estado === "Próxima") && (
             <TouchableOpacity
               onPress={() => cancelarCita(cita.id)}
+              disabled={cancelandoId !== null}
               style={styles.cancelButton}
             >
-              <Text style={styles.cancelText}>Cancelar cita</Text>
+                <Text style={styles.cancelText}>{cancelandoId === cita.id ? "Cancelando..." : "Cancelar cita"}</Text>
             </TouchableOpacity>
           )}
       </View>
@@ -746,7 +793,7 @@ export default function Home() {
 
   // TARJETA DE CITA EN HISTORIAL
   const TarjetaHistorialCita = ({ cita }) => {
-    const esCompletada = cita.estado === "Completada";
+    const esCompletada = cita.statusId === 4;
     const areaTitulo = cita.area || cita.especialidad || "Psicología";
     const especialista = cita.especialista || cita.profesional || "Cita Kanvu";
     const modalidad = cita.modalidad || cita.lugar || "Presencial";
@@ -826,6 +873,7 @@ export default function Home() {
           <ScrollView
             style={{ flex: 1 }}
             contentContainerStyle={styles.historyScroll}
+            refreshControl={<RefreshControl refreshing={actualizando} onRefresh={cargarDatos} tintColor={VERDE} colors={[VERDE]} />}
             showsVerticalScrollIndicator={false}
           >
             <View style={styles.historySummaryRow}>
@@ -856,7 +904,7 @@ export default function Home() {
                 <Text style={styles.emptyIcon}>🍃</Text>
                 <Text style={styles.emptyTitle}>Tu historial está vacío</Text>
                 <Text style={styles.emptyText}>
-                  Aquí aparecerán las citas completadas y canceladas.
+                  Aquí aparecerán las citas a las que asististe, las canceladas y las no asistidas.
                 </Text>
               </View>
             ) : (
@@ -878,6 +926,7 @@ export default function Home() {
           <ScrollView
             style={{ flex: 1 }}
             contentContainerStyle={styles.scroll}
+            refreshControl={<RefreshControl refreshing={actualizando} onRefresh={cargarDatos} tintColor={VERDE} colors={[VERDE]} />}
             showsVerticalScrollIndicator={false}
           >
             {/* INICIO */}
@@ -1024,10 +1073,11 @@ export default function Home() {
 
                             <TouchableOpacity
                               onPress={() => cancelarCita(item.id)}
+                              disabled={cancelandoId !== null}
                               style={styles.cancelButton}
                             >
                               <Text style={styles.cancelText}>
-                                Cancelar cita
+                                {cancelandoId === item.id ? "Cancelando..." : "Cancelar cita"}
                               </Text>
                             </TouchableOpacity>
                           </>
@@ -1106,12 +1156,12 @@ export default function Home() {
                       <Text style={styles.emptyTitle}>
                         {filtroCitas === "Próximas"
                           ? "No tienes citas próximas o pendientes"
-                          : "No tienes citas pasadas completadas"}
+                          : "No tienes citas pasadas registradas"}
                       </Text>
                       <Text style={styles.emptyText}>
                         {filtroCitas === "Próximas"
                           ? "Agenda una nueva sesión presionando el botón +."
-                          : "Aquí aparecerán tus citas una vez que sean completadas."}
+                          : "Aquí aparecerán tus citas con asistencia o inasistencia registrada."}
                       </Text>
                     </View>
                   ) : (

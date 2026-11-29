@@ -1,9 +1,5 @@
 import { router } from "expo-router";
-import {
-  sendPasswordResetEmail,
-  signInWithEmailAndPassword,
-} from "firebase/auth";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -17,12 +13,40 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
-import { auth } from "../constants/firebase";
+import {
+  clearToken,
+  forgotPassword,
+  getToken,
+  getUser,
+  login,
+} from "../services/api";
 
 export default function Login() {
   const [correo, setCorreo] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
+  const [recuperando, setRecuperando] = useState(false);
+  
+  useEffect(() => {
+    const verificarSesion = async () => {
+      try {
+        const token = await getToken();
+
+        if (!token) return;
+
+        await getUser();
+
+        router.replace("/home");
+
+      } catch (error) {
+        if (error.status === 401 || error.status === 403) {
+          await clearToken();
+        }
+      }
+    };
+
+    verificarSesion();
+  }, []);
 
   const handleLogin = async () => {
     const emailLimpio = correo.trim();
@@ -30,49 +54,68 @@ export default function Login() {
     if (!emailLimpio || !password) {
       Alert.alert(
         "Campos incompletos",
-        "Ingresa tu correo institucional y contraseña.",
+        "Ingresa tu correo institucional y contraseña."
       );
+
       return;
     }
 
     try {
       setLoading(true);
-      await signInWithEmailAndPassword(auth, emailLimpio, password);
+
+      await login(emailLimpio, password);
+
       router.replace("/home");
+
     } catch (error) {
-      console.log("Error al iniciar sesión:", error.code);
       Alert.alert(
         "Error de acceso",
-        "Correo o contraseña incorrectos. Verifica tus datos.",
+        error.message
       );
+
     } finally {
       setLoading(false);
     }
   };
 
   const handleRecuperarPassword = async () => {
+    if (recuperando || loading) return;
+
     const emailLimpio = correo.trim();
 
     if (!emailLimpio) {
       Alert.alert(
         "Correo requerido",
-        "Escribe primero tu correo institucional para enviarte el enlace.",
+        "Escribe primero tu correo institucional para enviarte el enlace."
       );
       return;
     }
 
     try {
-      await sendPasswordResetEmail(auth, emailLimpio);
+      setRecuperando(true);
+
+      const data = await forgotPassword(emailLimpio);
+
       Alert.alert(
-        "Correo enviado",
-        "Revisa tu bandeja de entrada para restablecer tu contraseña.",
+        "Recuperar contraseña",
+        data.message
       );
+
     } catch (error) {
-      console.log("Error al enviar recuperación:", error.code);
-      Alert.alert(
-        "No se pudo enviar",
-        "Verifica que el correo esté registrado en el sistema.",
-      );
+      if (error.status === 429) {
+        Alert.alert(
+          "Demasiadas solicitudes",
+          "Espera un momento antes de volver a intentarlo."
+        );
+      } else {
+        Alert.alert(
+          "No se pudo enviar la solicitud",
+          error.message || "Comprueba tu conexión e inténtalo nuevamente."
+        );
+      }
+
+    } finally {
+      setRecuperando(false);
     }
   };
 
@@ -136,14 +179,21 @@ export default function Login() {
             <TouchableOpacity
               style={styles.forgotBtn}
               onPress={handleRecuperarPassword}
+              disabled={recuperando || loading}
             >
-              <Text style={styles.forgotText}>¿Olvidaste tu contraseña?</Text>
+              {recuperando ? (
+                <ActivityIndicator size="small" color="#596838" />
+              ) : (
+                <Text style={styles.forgotText}>
+                  ¿Olvidaste tu contraseña?
+                </Text>
+              )}
             </TouchableOpacity>
 
             <TouchableOpacity
               style={styles.loginBtn}
               onPress={handleLogin}
-              disabled={loading}
+              disabled={loading || recuperando}
               activeOpacity={0.85}
             >
               {loading ? (
