@@ -1,6 +1,5 @@
 import { router } from "expo-router";
-import { addDoc, collection, serverTimestamp } from "firebase/firestore";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -12,7 +11,11 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
-import { auth, db } from "../constants/firebase";
+import {
+  getAvailability,
+  createAppointment,
+  clearToken,
+} from "../services/api";
 
 const MESES_2026 = [
   { year: 2026, month: 10, label: "Noviembre 2026" },
@@ -23,17 +26,17 @@ const DIAS_SEMANA = ["Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"];
 
 const MODALIDADES = ["Presencial", "En línea"];
 
-const HORARIOS_40_MIN = [
-  { id: "09:00-09:40", inicio: "9:00 am", fin: "9:40 am" },
-  { id: "09:40-10:20", inicio: "9:40 am", fin: "10:20 am" },
-  { id: "10:20-11:00", inicio: "10:20 am", fin: "11:00 am" },
-  { id: "11:00-11:40", inicio: "11:00 am", fin: "11:40 am" },
-  { id: "11:40-12:20", inicio: "11:40 am", fin: "12:20 pm" },
-  { id: "14:00-14:40", inicio: "2:00 pm", fin: "2:40 pm" },
-  { id: "14:40-15:20", inicio: "2:40 pm", fin: "3:20 pm" },
-  { id: "15:20-16:00", inicio: "3:20 pm", fin: "4:00 pm" },
-  { id: "16:00-16:40", inicio: "4:00 pm", fin: "4:40 pm" },
-];
+// La pantalla conserva su formato DD/MM/AAAA; la API usa AAAA-MM-DD.
+function formatFechaAPI(fecha) {
+  const [dia, mes, anio] = fecha.split("/");
+  return `${anio}-${mes}-${dia}`;
+}
+
+function formatHora(hora) {
+  const [hours, minutes] = hora.split(":").map(Number);
+  const periodo = hours >= 12 ? "pm" : "am";
+  return `${hours % 12 || 12}:${String(minutes).padStart(2, "0")} ${periodo}`;
+}
 
 function formatFechaDDMMAAAA(date) {
   const d = String(date.getDate()).padStart(2, "0");
@@ -52,6 +55,49 @@ export default function SolicitarCita() {
   const [fecha, setFecha] = useState("");
   const [horario, setHorario] = useState("");
   const [motivo, setMotivo] = useState("");
+  const [horarios, setHorarios] = useState([]);
+  const [cargandoHorarios, setCargandoHorarios] = useState(false);
+  const [errorHorarios, setErrorHorarios] = useState("");
+  const [recargarHorarios, setRecargarHorarios] = useState(0);
+  const guardando = useRef(false);
+  const [enviada, setEnviada] = useState(false);
+
+  // Consultar la disponibilidad real al elegir una fecha.
+  useEffect(() => {
+    if (!fecha) return;
+
+    let activo = true;
+
+    const cargarHorarios = async () => {
+      try {
+        const slots = await getAvailability(formatFechaAPI(fecha));
+        if (!activo) return;
+
+        setHorarios(slots.map((slot) => ({
+          id: slot.time_start,
+          inicio: formatHora(slot.time_start),
+          fin: formatHora(slot.time_end),
+          time_start: slot.time_start,
+        })));
+      } catch (error) {
+        if (!activo) return;
+        if (error.status === 401 || error.status === 403) {
+          await clearToken();
+          if (!activo) return;
+          Alert.alert("Sesión no disponible", "Inicia sesión nuevamente.");
+          router.replace("/login");
+          return;
+        }
+        setErrorHorarios(error.message || "No se pudieron consultar los horarios.");
+      } finally {
+        if (activo) setCargandoHorarios(false);
+      }
+    };
+
+    cargarHorarios();
+    return () => { activo = false; };
+  }, [fecha, recargarHorarios]);
+
 
   const hoy = useMemo(() => {
     const now = new Date();
@@ -94,7 +140,7 @@ export default function SolicitarCita() {
         return;
       }
 
-      if (!horario) {
+      if (cargandoHorarios || !horarios.some((item) => `${item.inicio} - ${item.fin}` === horario)) {
         Alert.alert("Horario requerido", "Selecciona un horario.");
         return;
       }
@@ -104,6 +150,7 @@ export default function SolicitarCita() {
   };
 
   const handleBack = () => {
+    if (guardando.current || enviada) return;
     if (step > 1) {
       setStep((actual) => actual - 1);
     } else {
@@ -112,48 +159,54 @@ export default function SolicitarCita() {
   };
 
   const guardarCita = async () => {
-    const user = auth.currentUser;
+    if (guardando.current || enviada) return;
 
-    if (!user) {
-      Alert.alert("Sesión no encontrada", "Inicia sesión nuevamente.");
-      router.replace("/login");
+    const slot = horarios.find((item) => `${item.inicio} - ${item.fin}` === horario);
+    if (!fecha || !slot || cargandoHorarios) {
+      Alert.alert("Datos incompletos", "Selecciona una fecha y un horario disponible.");
       return;
     }
 
+    guardando.current = true;
     try {
       setLoading(true);
 
-      await addDoc(collection(db, "citas"), {
-        userId: user.uid,
-        userName: user.displayName || "Usuario",
-        userEmail: user.email || "",
-        modalidad,
-        fecha,
-        horario,
-        duracionMinutos: 40,
-        motivo: motivo.trim(),
-        estado: "Pendiente",
-        createdAt: serverTimestamp(),
+      await createAppointment({
+        appointment_date: formatFechaAPI(fecha),
+        time_start: slot.time_start,
+        modality_id: modalidad === "Presencial" ? 1 : 2,
+        reason: motivo.trim(),
       });
 
+      setEnviada(true);
       Alert.alert(
         "¡Solicitud enviada!",
         "Tu cita se guardó correctamente en Kanvu.",
-        [
-          {
-            text: "Aceptar",
-            onPress: () => router.replace("/home"),
-          },
-        ],
+        [{ text: "Aceptar", onPress: () => router.replace("/home") }],
+        { cancelable: false },
       );
     } catch (error) {
-      console.log("Error al guardar cita:", error);
+      if (error.status === 401 || error.status === 403) {
+        await clearToken();
+        Alert.alert("Sesión no disponible", "Inicia sesión nuevamente.");
+        router.replace("/login");
+        return;
+      }
 
-      Alert.alert(
-        "Error",
-        "No se pudo guardar tu solicitud. Comprueba tu conexión.",
-      );
+      if (error.status === 409) {
+        setHorario("");
+        setHorarios([]);
+        setErrorHorarios("");
+        setCargandoHorarios(true);
+        setStep(1);
+        setRecargarHorarios((actual) => actual + 1);
+        Alert.alert("Horario no disponible", "Selecciona otro horario para tu cita.");
+        return;
+      }
+
+      Alert.alert("Error", error.message || "No se pudo guardar tu solicitud.");
     } finally {
+      guardando.current = false;
       setLoading(false);
     }
   };
@@ -275,7 +328,15 @@ export default function SolicitarCita() {
                     <TouchableOpacity
                       key={celda.key}
                       disabled={celda.disabled}
-                      onPress={() => setFecha(celda.formatted)}
+                      onPress={() => {
+                        if (fecha !== celda.formatted) {
+                          setHorario("");
+                          setHorarios([]);
+                          setErrorHorarios("");
+                          setCargandoHorarios(true);
+                          setFecha(celda.formatted);
+                        }
+                      }}
                       style={[
                         styles.dayCell,
                         celda.disabled && styles.dayDisabled,
@@ -301,8 +362,34 @@ export default function SolicitarCita() {
               Horarios disponibles (40 minutos)
             </Text>
 
+            {!fecha && (
+              <Text style={styles.subtitle}>
+                Selecciona una fecha para consultar los horarios.
+              </Text>
+            )}
+            {cargandoHorarios && <ActivityIndicator color="#65763D" />}
+            {errorHorarios !== "" && (
+              <View>
+                <Text style={styles.subtitle}>{errorHorarios}</Text>
+                <TouchableOpacity onPress={() => {
+                  setHorario("");
+                  setHorarios([]);
+                  setCargandoHorarios(true);
+                  setErrorHorarios("");
+                  setRecargarHorarios((actual) => actual + 1);
+                }}>
+                  <Text style={styles.label}>Reintentar</Text>
+                </TouchableOpacity>
+              </View>
+            )}
+            {fecha && !cargandoHorarios && !errorHorarios && horarios.length === 0 && (
+              <Text style={styles.subtitle}>
+                No hay horarios disponibles para esta fecha.
+              </Text>
+            )}
+
             <View style={styles.grid}>
-              {HORARIOS_40_MIN.map((item) => {
+              {horarios.map((item) => {
                 const etiqueta = `${item.inicio} - ${item.fin}`;
                 const activo = horario === etiqueta;
 
@@ -383,7 +470,7 @@ export default function SolicitarCita() {
             step === 1 && (!fecha || !horario) && styles.buttonMuted,
           ]}
           onPress={step < totalSteps ? handleNext : guardarCita}
-          disabled={loading}
+          disabled={loading || enviada || (step === 1 && cargandoHorarios)}
         >
           {loading ? (
             <ActivityIndicator color="#FFFFFF" />
